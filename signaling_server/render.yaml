@@ -1,0 +1,14 @@
+# Render.com deployment configuration
+# Alternative to Railway (also free)
+
+services:
+  - type: web
+    name: lumo-signaling
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production

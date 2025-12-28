@@ -1,0 +1,3 @@
+This folder is intended for on-device AI models.
+Note: Modern versions of Lumo Chat download models (GGUF) dynamically to caching directories.
+This folder remains for legacy TFLite models if manually placed.

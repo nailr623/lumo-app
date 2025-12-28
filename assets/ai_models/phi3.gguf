@@ -1,0 +1,2 @@
+LUMO_AI_MODEL_PLACEHOLDER: phi3.gguf
+Run download_models.sh for real weights.
