@@ -5,6 +5,7 @@
  * - WebRTC signaling
  * - Queue management
  * - Gender filtering (optional)
+ * - Rate limiting & security
  * 
  * Deploy this to: Railway, Render, Heroku, or any Node.js hosting
  */
@@ -14,8 +15,56 @@ const http = require('http');
 
 const PORT = process.env.PORT || 8080;
 
+// ============ SECURITY: Rate Limiting ============
+const rateLimits = new Map(); // ip -> { count, resetTime }
+const MAX_CONNECTIONS_PER_IP = 5;
+const MAX_MESSAGES_PER_MINUTE = 60;
+const RATE_LIMIT_WINDOW = 60000; // 1 minute
+
+function checkRateLimit(ip, type = 'message') {
+  const now = Date.now();
+  const key = `${ip}:${type}`;
+  const limit = rateLimits.get(key);
+  
+  if (!limit || now > limit.resetTime) {
+    rateLimits.set(key, { count: 1, resetTime: now + RATE_LIMIT_WINDOW });
+    return true;
+  }
+  
+  const maxLimit = type === 'connection' ? MAX_CONNECTIONS_PER_IP : MAX_MESSAGES_PER_MINUTE;
+  if (limit.count >= maxLimit) {
+    return false;
+  }
+  
+  limit.count++;
+  return true;
+}
+
+// ============ SECURITY: Input Validation ============
+const VALID_MESSAGE_TYPES = ['register', 'find-match', 'cancel-search', 'next-match', 'offer', 'answer', 'ice-candidate', 'end-call'];
+const MAX_MESSAGE_SIZE = 65536; // 64KB max for SDP
+const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function validateMessage(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (!data.type || !VALID_MESSAGE_TYPES.includes(data.type)) return false;
+  if (data.userId && !USER_ID_PATTERN.test(data.userId)) return false;
+  if (data.to && !USER_ID_PATTERN.test(data.to)) return false;
+  return true;
+}
+
+function sanitizeString(str, maxLength = 100) {
+  if (typeof str !== 'string') return '';
+  return str.slice(0, maxLength).replace(/[<>\"'&]/g, '');
+}
+
 // Create HTTP server
 const server = http.createServer((req, res) => {
+  // Security headers
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ 
@@ -31,10 +80,13 @@ const server = http.createServer((req, res) => {
 });
 
 // Create WebSocket server
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({ 
+  server,
+  maxPayload: MAX_MESSAGE_SIZE, // Limit message size
+});
 
 // Store connected clients
-const clients = new Map(); // userId -> { ws, gender, country }
+const clients = new Map(); // userId -> { ws, gender, country, ip }
 
 // Waiting queue for random matching
 const waitingQueue = []; // Array of userIds waiting for match
@@ -42,16 +94,37 @@ const waitingQueue = []; // Array of userIds waiting for match
 // Active calls tracking
 const activeCalls = new Map(); // userId -> partnerId
 
-// Helper: Find random match
-function findRandomMatch(userId, userGender) {
+// Clean up rate limits periodically
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, limit] of rateLimits.entries()) {
+    if (now > limit.resetTime) {
+      rateLimits.delete(key);
+    }
+  }
+}, 60000);
+
+// Helper: Find random match with optional gender filtering
+function findRandomMatch(userId, userGender = 'any') {
   // Filter out the requesting user
-  const availableUsers = waitingQueue.filter(id => id !== userId);
+  let availableUsers = waitingQueue.filter(id => id !== userId);
+  
+  // Optional: Gender-based filtering
+  if (userGender && userGender !== 'any') {
+    const genderFiltered = availableUsers.filter(id => {
+      const client = clients.get(id);
+      return client && (client.gender === 'any' || client.gender !== userGender);
+    });
+    if (genderFiltered.length > 0) {
+      availableUsers = genderFiltered;
+    }
+  }
   
   if (availableUsers.length === 0) {
     return null;
   }
 
-  // Random selection (can add gender filtering here)
+  // Random selection
   const randomIndex = Math.floor(Math.random() * availableUsers.length);
   return availableUsers[randomIndex];
 }
@@ -74,24 +147,74 @@ function sendToUser(userId, data) {
   return false;
 }
 
-wss.on('connection', (ws) => {
-  console.log('📱 New client connected');
+wss.on('connection', (ws, req) => {
+  // Get client IP for rate limiting
+  const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || 
+             req.socket.remoteAddress || 
+             'unknown';
+  
+  // Check connection rate limit
+  if (!checkRateLimit(ip, 'connection')) {
+    console.log(`🚫 Rate limit exceeded for IP: ${ip}`);
+    ws.close(1008, 'Rate limit exceeded');
+    return;
+  }
+  
+  console.log(`📱 New client connected from ${ip}`);
   
   let userId = null;
 
   ws.on('message', (message) => {
     try {
+      // Check message rate limit
+      if (!checkRateLimit(ip, 'message')) {
+        ws.send(JSON.stringify({
+          type: 'error',
+          message: 'Rate limit exceeded. Please slow down.',
+        }));
+        return;
+      }
+      
+      // Check message size
+      if (message.length > MAX_MESSAGE_SIZE) {
+        ws.send(JSON.stringify({
+          type: 'error',
+          message: 'Message too large',
+        }));
+        return;
+      }
+      
       const data = JSON.parse(message);
+      
+      // Validate message structure
+      if (!validateMessage(data)) {
+        console.log(`⚠️ Invalid message from ${ip}`);
+        ws.send(JSON.stringify({
+          type: 'error',
+          message: 'Invalid message format',
+        }));
+        return;
+      }
+      
       console.log(`📨 Received: ${data.type} from ${data.from || userId || 'unknown'}`);
 
       switch (data.type) {
         case 'register':
           // Register user with metadata
-          userId = data.userId;
+          userId = sanitizeString(data.userId, 64);
+          if (!userId || !USER_ID_PATTERN.test(userId)) {
+            ws.send(JSON.stringify({
+              type: 'error',
+              message: 'Invalid user ID',
+            }));
+            return;
+          }
+          
           clients.set(userId, {
             ws: ws,
-            gender: data.gender || 'any',
-            country: data.country || 'unknown',
+            gender: sanitizeString(data.gender || 'any', 10),
+            country: sanitizeString(data.country || 'unknown', 50),
+            ip: ip,
           });
           console.log(`✅ User registered: ${userId} (${data.gender || 'any'})`);
           

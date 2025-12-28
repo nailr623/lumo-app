@@ -41,15 +41,10 @@ class InfrastructureConfig {
       return customUrl;
     }
 
-    // For production, use a deployed server
-    // Options:
-    // 1. Railway: wss://your-app.up.railway.app
-    // 2. Render: wss://your-app.onrender.com
-    // 3. Self-hosted: wss://your-server.com
-
+    // For production, use the deployed Render.com server
     if (kReleaseMode) {
-      // Production - Use Render free tier (recommended)
-      return 'wss://lumo-signaling.onrender.com';
+      // Production - Deployed on Render.com (FREE)
+      return 'wss://lumo-app.onrender.com';
     } else {
       // Development - Local server
       return 'ws://localhost:8080';
